@@ -236,6 +236,20 @@ def parse_x_data(data: dict) -> SocialPost | None:
                           for item in all_media)
         photo_count = sum(isinstance(item, dict) and item.get('type') == 'photo' for item in all_media)
         media_complete = media_complete and video_count <= 1 and photo_count <= len(images)
+    # Photos of a quoted tweet follow the post's own; quoted video/GIF is not copied.
+    quote = status.get('quote')
+    quote_media = quote.get('media') if isinstance(quote, dict) else None
+    if isinstance(quote_media, dict):
+        quote_photos = quote_media.get('photos') if isinstance(quote_media.get('photos'), list) else []
+        quoted = tuple(p['url'] for p in quote_photos if isinstance(p, dict)
+                       and isinstance(p.get('url'), str) and allowed_url(p['url'], media=True))
+        quote_all = quote_media.get('all') if isinstance(quote_media.get('all'), list) else []
+        media_complete = (media_complete and len(quoted) == len(quote_photos)
+                          and len(images) + len(quoted) + int(has_video) <= MAX_SLIDES
+                          and not any(quote_media.get(key) for key in ('videos', 'animated', 'gifs'))
+                          and all(isinstance(item, dict) and item.get('type') == 'photo' for item in quote_all))
+        images = (images + quoted)[:MAX_SLIDES - int(has_video)]
+        has_media = has_media or bool(quoted)
     trans_obj = status.get('translation')
     target = normalize_text(trans_obj.get('target_lang')).lower() if isinstance(trans_obj, dict) else ''
     translation = translation_text(trans_obj.get('text'), provider='fxtwitter') if isinstance(trans_obj, dict) and target in ('ru', 'ru-ru') else None
