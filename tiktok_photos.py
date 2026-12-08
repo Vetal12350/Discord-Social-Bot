@@ -16,7 +16,7 @@ from link_utils import TIKTOK_HOSTS, is_supported_url
 from safe_http import allowed_url
 
 MAX_HTML_BYTES = 2 * 1024 * 1024
-MAX_SLIDES = 10  # One Discord webhook message supports at most 10 files.
+MAX_SLIDES = 30  # Sent as up to 3 webhook messages of 10 files each.
 MAX_URLS_PER_SLIDE = 3  # Primary CDN URL plus at most two mirrors of the same slide.
 PHOTO_PATH = re.compile(r"/@[A-Za-z0-9_.-]{1,100}/photo/([0-9]{1,20})/?", re.I)
 REHYDRATION = re.compile(

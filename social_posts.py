@@ -29,7 +29,7 @@ from link_utils import (X_HOSTS, TIKTOK_HOSTS, TELEGRAM_HOSTS, YOUTUBE_HOSTS, ca
                         is_supported_url, to_embed_url)
 from media import run_media
 from protected_text import mask_tokens, preserves_tokens, restore_tokens
-from tiktok_photos import fetch_tiktok_photo_post
+from tiktok_photos import MAX_SLIDES, fetch_tiktok_photo_post
 from safe_http import allowed_url
 
 log = logging.getLogger(__name__)
@@ -200,7 +200,7 @@ def parse_x_data(data: dict) -> SocialPost | None:
     if not original and not has_media:
         return None
     photos = media.get('photos', []) if isinstance(media, dict) else []
-    images = tuple(p['url'] for p in photos[:10] if isinstance(p, dict)
+    images = tuple(p['url'] for p in photos[:MAX_SLIDES] if isinstance(p, dict)
                    and isinstance(p.get('url'), str) and allowed_url(p['url'], media=True)) if isinstance(photos, list) else ()
     videos = media.get('videos') if isinstance(media, dict) else None
     all_media = media.get('all', []) if isinstance(media, dict) else []
@@ -230,7 +230,7 @@ def parse_x_data(data: dict) -> SocialPost | None:
                 video_url = selected['url']
     media_complete = (isinstance(photos, list) and len(images) == len(photos)
                       and (not isinstance(videos, list) or len(videos) <= 1)
-                      and len(images) + int(has_video) <= 10)
+                      and len(images) + int(has_video) <= MAX_SLIDES)
     if isinstance(all_media, list):
         video_count = sum(isinstance(item, dict) and item.get('type') in {'video', 'gif', 'animated_gif'}
                           for item in all_media)
@@ -521,8 +521,8 @@ def parse_telegram_html(page: str, channel: str) -> SocialPost | None:
     photos, videos = widget.photos, widget.videos
     if widget.error or not (original or photos or videos):
         return None
-    # A gallery is published whole or not at all (one video and 10 files per message).
-    if (len(videos) > 1 or len(photos) + len(videos) > 10
+    # A gallery is published whole or not at all.
+    if (len(videos) > 1 or len(photos) + len(videos) > MAX_SLIDES
             or not all(allowed_url(url, media=True) for url in photos)
             or any(url and not allowed_url(url, media=True) for url in videos)):
         log.info('Telegram post result=unsupported_media photos=%d videos=%d', len(photos), len(videos))

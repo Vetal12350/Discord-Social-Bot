@@ -211,6 +211,17 @@ class WebhookPoster:
                  reason, len(expected), len(actual), data.get('content') == content)
         return Receipt(int(data['id']), confirmed, reason)
 
+    async def delete(self, session, webhook, message_id: int, thread_id) -> None:
+        """Best effort: remove an earlier part of a multi-message gallery after a failure."""
+        params = {'thread_id': str(thread_id)} if thread_id is not None else None
+        try:
+            async with session.delete(f'https://discord.com/api/v10/webhooks/{webhook.id}/{webhook.token}'
+                                      f'/messages/{int(message_id)}', params=params, allow_redirects=False,
+                                      timeout=aiohttp.ClientTimeout(total=15)) as response:
+                log.info('webhook_part_delete status=%d', response.status)
+        except (aiohttp.ClientError, TimeoutError, OSError) as exc:
+            log.info('webhook_part_delete error=%s', type(exc).__name__)
+
 
 async def delete_source_if_safe(message, source, receipt, *, media_complete: bool,
                                 text_complete: bool, caption_available: bool,
