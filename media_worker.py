@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from link_utils import TIKTOK_HOSTS, is_supported_url
+from link_utils import TIKTOK_HOSTS, X_HOSTS, is_supported_url
 from safe_http import allowed_url, public_ip
 
 
@@ -171,7 +171,9 @@ def network_guard(event, args):
 
 def main():
     mode, url, folder, limit = sys.argv[1:]
-    if mode not in {'metadata', 'download'} or not is_supported_url(url):
+    # yt-dlp only for X/TikTok; Telegram and YouTube never reach this worker.
+    if (mode not in {'metadata', 'download'} or not is_supported_url(url)
+            or urlsplit(url).hostname.lower() not in X_HOSTS | TIKTOK_HOSTS):
         raise ValueError('Invalid media request')
     # Explicitly load built-in extractors only; never discover third-party plugins.
     import yt_dlp

@@ -176,6 +176,8 @@ class VideoBot(discord.Client):
             media.unlink(missing_ok=True)
         else:
             log.info('direct_mp4_skipped reason=no_direct_url')
+        if post and post.platform == 'Telegram':
+            raise RuntimeError('No public MP4 available')  # yt-dlp worker is for X/TikTok only.
         await run_media(source, folder, download=True, limit=limit)
         if not media.is_file() or media.stat().st_size == 0:
             raise RuntimeError('No public MP4 available')
@@ -351,6 +353,8 @@ class VideoBot(discord.Client):
                                 await self.media_cache.put(photo_key, photo)
                             paths.append(photo)
                             used += photo.stat().st_size
+                        if post.platform == 'YouTube':
+                            player_link = to_embed_url(source)  # Discord's own Shorts player.
                         if player_link:
                             line = ('\n' if content else '') + player_link
                             if units(content + line) > 2000:
