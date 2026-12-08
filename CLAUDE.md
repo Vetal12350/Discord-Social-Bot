@@ -22,13 +22,14 @@
 - `media.py` (запуск воркера, лимиты, диагностика), `media_worker.py` (одноразовый yt-dlp), `tiktok_requests.py`, `tiktok_photos.py`, `safe_http.py`, `browser_http.py` (сеть с allowlist).
 - `tools/weekly_stats.py` — офлайн-разбор журнала; `docs/` — инструкции и аудиты TikTok.
 
-## Текущее состояние (на 23.11.2026)
+## Текущее состояние (на 08.12.2026)
 
 ### Сделано
 - #19 зеркала слайдов TikTok при 403/404 — выпущено на VPS, пост на 9 слайдов проверен в Discord.
 - #20 зеркала CDN для TikTok-видео при 403/404 (тот же формат, до 3 копий), #21 Dependabot (yt-dlp ежедневно, остальное minor/patch), #18 `tools/weekly_stats.py [--details]` — слиты в `main` (`e3b2da8`). Обновление VPS до `e3b2da8` владелец не подтвердил.
 - #24 (этот файл и `.claude/settings.json`) — слит в `main` (`9625c69`).
 - #25 (этот раздел, `graphify-out/` в `.gitignore`), #22 `actions/checkout` 4→7 и #23 `actions/setup-python` 5→7 — слиты в `main` (`a1c271e`), CI зелёный на 3.13/3.14.
+- #27 причина, почему не раскрылась короткая ссылка TikTok (`TikTok redirect unavailable|unsupported_destination`), #28 запасной плеер: одиночное видео при сбое скачивания уходит подписью и ссылкой `vt.tnktok.com`/`fixupx.com` (`repost_video_fallback`), #29 автовыпуск — слиты в `main` (`4826d88`). VPS вручную обновлён до `4826d88` 08.12.2026, плеер проверен в Discord на TikTok с 403 `html_challenge`.
 
 ### Решения и почему
 - Очередь сообщений не нужна: отказов `repost skipped` по inflight не было.
@@ -41,17 +42,16 @@
 ### Осталось
 - Больше 10 картинок несколькими сообщениями (TikTok до 35 слайдов, X-пост на 20 картинок `gabei_swqazx/status/2121543668607942804`). Ждёт решения владельца: удалять ли уже отправленные части при сбое (рекомендовано да) и предел 30.
 - YouTube Shorts: прогнать на VPS `yt-dlp -s -F` с реальным ID; выбрать вариант A (перевод через oEmbed, плеер Discord) или B (скачивание).
-- Проверить на VPS видео `vt.tiktok.com/ZSpb3bLxF` после выпуска #20: в журнале ищи `media_worker_mirror`.
 - Автовыпуск (#29): владелец должен один раз запустить `tools/vps_deploy_bootstrap.sh` и завести environment `production` с секретами.
 - Ветка `main` не защищена; включены ли secret scanning и push protection — неизвестно.
 
 ### Риски
-- 403 `html_challenge` на CDN TikTok может остаться, если подпись привязана к сессии или IP: польза зеркал не доказана.
+- 403 `html_challenge` на CDN TikTok остаётся (08.12: два ролика подряд), зеркала не помогают; такие видео уходят плеером #28, а не файлом.
 - `MediaTooLarge` логируется только как `Webhook repost incomplete`, без `repost_failure`.
 - Лимит размера считается на всё сообщение: `min(19 МиБ, лимит сервера)`, без бустов — 10 МБ.
 - Фото из цитируемого твита (quote) не пересылаются.
 - Старая копия v1 в OneDrive у владельца (`дд бот`), возможно с `.env` в облаке.
-- На VPS 44 обновления ОС и требуется перезагрузка.
+- На VPS 82 обновления ОС и требуется перезагрузка.
 
 ### Выпуск на VPS
 - После настройки (`docs/VPS_AUTO_UPDATE_RU.md`) выпускает агент: после «да» владельца на merge запусти workflow `deploy.yml` (`sha` = голова `main`, `action=deploy`) и дождись `DEPLOYED`. Откат — `action=rollback` с текущим SHA.
