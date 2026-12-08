@@ -22,7 +22,7 @@ from media_cache import MediaCache
 from process_limits import under_pressure
 from mp4_info import InvalidMP4, inspect_mp4
 from safe_http import make_session
-from social_posts import SocialPost, fetch_social_post
+from social_posts import MAX_SLIDES, SocialPost, fetch_social_post
 from animation import AnimationError, convert_animation
 from webhook_repost import WebhookFailure, WebhookPoster, caption, delete_source_if_safe, units
 
@@ -32,6 +32,7 @@ NO_MENTIONS = discord.AllowedMentions.none()
 # media lock still serializes downloads and prevents simultaneous uploads.
 MAX_AUTO_INFLIGHT = 8
 MAX_USER_INFLIGHT = 4
+MAX_PARTS = 3  # Webhook messages per gallery (MAX_SLIDES files in total).
 
 
 def clip(text: str, limit: int) -> str:
@@ -303,7 +304,6 @@ class VideoBot(discord.Client):
                     with tempfile.TemporaryDirectory(prefix='social_repost_') as temp, ExitStack() as stack:
                         folder = Path(temp)
                         paths = []
-                        used = 0
                         if post.has_video or post.video_url:
                             animation_key = ('animation', canonical_url(source), post.video_url, limit)
                             video = (await self.media_cache.get(animation_key, folder / 'animation.webp', limit)
@@ -336,12 +336,9 @@ class VideoBot(discord.Client):
                                          details['format'], details['frames'], details['loop'], details['bytes'])
                             if video is not None:
                                 paths.append(video)
-                                used += video.stat().st_size
-                        for index, image in enumerate(post.image_urls[:10 - len(paths)]):
+                        for index, image in enumerate(post.image_urls[:MAX_SLIDES - len(paths)]):
                             stage = 'image_prepare'
-                            remaining = limit - used
-                            if remaining <= 0:
-                                raise MediaTooLarge('Repost exceeds upload budget')
+                            remaining = limit  # Per file; files are grouped per message below.
                             photo_key = ('photo', image)
                             photo = await self.media_cache.get(photo_key, folder / f'photo_{index + 1}.img', remaining)
                             if photo is None:
@@ -352,7 +349,6 @@ class VideoBot(discord.Client):
                                     folder / f'photo_{index + 1}.img', remaining)
                                 await self.media_cache.put(photo_key, photo)
                             paths.append(photo)
-                            used += photo.stat().st_size
                         if post.platform == 'YouTube':
                             player_link = to_embed_url(source)  # Discord's own Shorts player.
                         if player_link:
@@ -364,15 +360,39 @@ class VideoBot(discord.Client):
                             raise WebhookFailure('Не удалось получить медиа; исходное сообщение сохранено.')
                         if not content and not paths:
                             raise WebhookFailure('У публикации нет доступного текста или медиа.')
-                        files = [stack.enter_context(closing(discord.File(path, filename=path.name))) for path in paths]
-                        sending = True
-                        stage = 'webhook'
-                        receipt = await self.webhook_poster.execute(
-                            self.http_session, webhook, parent_id, thread_id, message.channel.id,
-                            message.author, content, files, player_link=player_link)
+                        # Discord: 10 files and the upload limit per message; at most 3 messages.
+                        parts, size = [[]], 0
+                        for path in paths:
+                            length = path.stat().st_size
+                            if len(parts[-1]) == 10 or (parts[-1] and size + length > limit):
+                                parts.append([])
+                                size = 0
+                            parts[-1].append(path)
+                            size += length
+                        if len(parts) > MAX_PARTS:
+                            raise MediaTooLarge('Repost exceeds upload budget')
+                        receipts = []
+                        try:
+                            for number, part in enumerate(parts):
+                                files = [stack.enter_context(closing(discord.File(path, filename=path.name)))
+                                         for path in part]
+                                sending = True
+                                stage = 'webhook'
+                                receipts.append(await self.webhook_poster.execute(
+                                    self.http_session, webhook, parent_id, thread_id, message.channel.id,
+                                    message.author, content if number == 0 else '', files,
+                                    player_link=player_link if number == 0 else ''))
+                        except WebhookFailure:
+                            # Never leave a partial gallery behind (owner's decision).
+                            for sent in receipts:
+                                await self.webhook_poster.delete(self.http_session, webhook,
+                                                                 sent.message_id, thread_id)
+                            raise
+                        receipt = next((r for r in receipts if not r.media_confirmed), receipts[0])
                         log.info('repost_receipt stage=webhook source_key=%s message_id=%s channel_id=%s '
-                                 'media_confirmed=%s reason=%s', source_log_key(source), message.id,
-                                 message.channel.id, receipt.media_confirmed, receipt.confirmation_reason)
+                                 'media_confirmed=%s reason=%s parts=%d', source_log_key(source), message.id,
+                                 message.channel.id, receipt.media_confirmed, receipt.confirmation_reason,
+                                 len(parts))
         except WebhookFailure as exc:
             log.warning('repost_failure stage=%s error_type=WebhookFailure source_key=%s '
                         'message_id=%s channel_id=%s uncertain=%s', stage,
