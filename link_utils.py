@@ -27,6 +27,11 @@ X_HOSTS.update(
 TIKTOK_HOSTS = {"tiktok.com", "www.tiktok.com", "m.tiktok.com", "vm.tiktok.com", "vt.tiktok.com"}
 TELEGRAM_HOSTS = {"t.me", "telegram.me", "www.telegram.me"}
 YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com"}
+REDDIT_HOSTS = {"reddit.com", "www.reddit.com", "old.reddit.com", "new.reddit.com", "m.reddit.com",
+                "np.reddit.com", "redd.it"}
+# A post: /r/<sub>/comments/<id>[/<slug>[/<comment>]] or /comments/<id>; redd.it/<id>.
+# Share links (/r/<sub>/s/<code>) need www.reddit.com, which blocks the VPS, so they are not matched.
+REDDIT_PATH = re.compile(r"(?:/r/[A-Za-z0-9_]{2,21})?/comments/([a-z0-9]{5,10})(?:/[^/]{1,300}(?:/[a-z0-9]{5,10})?)?/?")
 # Public channel posts only: /c/ (private), joinchat and +invite never match.
 TELEGRAM_PATH = re.compile(r"/(?:s/)?([A-Za-z][A-Za-z0-9_]{3,31})/([0-9]{1,12})/?")
 SHORTS_PATH = re.compile(r"/shorts/([A-Za-z0-9_-]{11})/?")
@@ -68,9 +73,19 @@ def is_supported_url(url: str) -> bool:
             return bool(match) and match.group(1).lower() not in {"joinchat", "addstickers", "share", "proxy"}
         if host in YOUTUBE_HOSTS:
             return bool(SHORTS_PATH.fullmatch(p.path))
+        if host == "redd.it":
+            return bool(re.fullmatch(r"/[a-z0-9]{5,10}/?", p.path))
+        if host in REDDIT_HOSTS:
+            return bool(REDDIT_PATH.fullmatch(p.path))
         return False
     except ValueError:
         return False
+
+
+def reddit_id(parsed) -> str:
+    if parsed.hostname.lower() == "redd.it":
+        return parsed.path.strip("/")
+    return REDDIT_PATH.fullmatch(parsed.path).group(1)
 
 
 def canonical_url(url: str) -> str:
@@ -85,6 +100,8 @@ def canonical_url(url: str) -> str:
         return 'https://t.me/%s/%s' % TELEGRAM_PATH.fullmatch(p.path).groups()
     if p.hostname.lower() in YOUTUBE_HOSTS:
         return 'https://www.youtube.com/shorts/' + SHORTS_PATH.fullmatch(p.path).group(1)
+    if p.hostname.lower() in REDDIT_HOSTS:
+        return 'https://www.reddit.com/comments/' + reddit_id(p)
     return urlunsplit(('https', p.hostname.lower(), p.path.rstrip('/'), '', ''))
 
 
@@ -99,6 +116,8 @@ def source_log_key(url: str) -> str:
         return 'telegram:' + TELEGRAM_PATH.fullmatch(parsed.path).group(2)
     if parsed.hostname.lower() in YOUTUBE_HOSTS:
         return 'youtube:' + SHORTS_PATH.fullmatch(parsed.path).group(1)
+    if parsed.hostname.lower() in REDDIT_HOSTS:
+        return 'reddit:' + reddit_id(parsed)
     match = re.search(r'/(?:video|photo)/([0-9]+)', parsed.path, re.I)
     if match:
         return 'tiktok:' + match.group(1)
@@ -111,7 +130,7 @@ def to_embed_url(url: str) -> str:
         raise ValueError("Unsupported or malformed social link")
     p = urlsplit(url)
     host = (p.hostname or "").lower()
-    if host in TELEGRAM_HOSTS or host in YOUTUBE_HOSTS:
+    if host in TELEGRAM_HOSTS or host in YOUTUBE_HOSTS or host in REDDIT_HOSTS:
         return canonical_url(url)  # Discord shows these natively: post card / YouTube player.
     if host in X_HOSTS:
         proxy = "fixupx.com"

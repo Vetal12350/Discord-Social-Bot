@@ -25,7 +25,7 @@ except ImportError:
     LangDetectException = ValueError
     detect = None
 
-from link_utils import (X_HOSTS, TIKTOK_HOSTS, TELEGRAM_HOSTS, YOUTUBE_HOSTS, canonical_url,
+from link_utils import (X_HOSTS, TIKTOK_HOSTS, TELEGRAM_HOSTS, YOUTUBE_HOSTS, REDDIT_HOSTS, canonical_url,
                         is_supported_url, to_embed_url)
 from media import run_media
 from protected_text import mask_tokens, preserves_tokens, restore_tokens
@@ -62,6 +62,8 @@ class SocialPost:
     is_gif: bool = False
     # Per-slide mirror URLs (same image, other CDN host), aligned with image_urls.
     image_alternates: tuple[tuple[str, ...], ...] = ()
+    # Separate audio track to merge into video_url (Reddit DASH), best first.
+    audio_urls: tuple[str, ...] = ()
 
 
 def truncate(text: str, max_chars: int = MAX_TEXT) -> str:
@@ -578,6 +580,84 @@ async def youtube_short(session, url: str) -> SocialPost | None:
                       handle='', original=title, translation=None, has_media=True)
 
 
+def reddit_media(source: dict) -> tuple[list[str], str, tuple[str, ...]] | None:
+    """Images, video and audio candidates of one Reddit post; None if any part can't be copied."""
+    media = source.get('secure_media') or source.get('media')
+    video = media.get('reddit_video') if isinstance(media, dict) else None
+    if isinstance(video, dict):
+        url = video.get('fallback_url')
+        if not isinstance(url, str) or not allowed_url(url, media=True):
+            return None
+        folder = url.split('?')[0].rsplit('/', 1)[0]
+        audio = (tuple(f'{folder}/{name}.mp4' for name in ('DASH_AUDIO_128', 'DASH_AUDIO_64', 'DASH_audio'))
+                 if video.get('has_audio') else ())
+        return [], url, audio
+    if source.get('is_gallery'):
+        items = (source.get('gallery_data') or {}).get('items')
+        metadata = source.get('media_metadata')
+        if not isinstance(items, list) or not items or not isinstance(metadata, dict):
+            return None
+        images = []
+        for item in items:
+            entry = metadata.get(item.get('media_id')) if isinstance(item, dict) else None
+            best = entry.get('s') if isinstance(entry, dict) and entry.get('e') == 'Image' else None
+            if not isinstance(best, dict) or not isinstance(best.get('u'), str):
+                return None  # Animated or failed items: the gallery is published whole or not at all.
+            images.append(best['u'])
+        return images, '', ()
+    url = source.get('url_overridden_by_dest') or source.get('url')
+    if source.get('post_hint') == 'image' and isinstance(url, str):
+        return [url], '', ()
+    return [], '', ()  # Text or external link: Discord's own link card stays in the text.
+
+
+def parse_reddit_json(data) -> SocialPost | None:
+    try:
+        post = data[0]['data']['children'][0]['data']
+    except (KeyError, IndexError, TypeError):
+        return None
+    if not isinstance(post, dict) or post.get('removed_by_category'):
+        return None
+    parents = post.get('crosspost_parent_list')
+    source = parents[0] if isinstance(parents, list) and parents and isinstance(parents[0], dict) else post
+    found = reddit_media(source)
+    if found is None:
+        log.info('Reddit post result=unsupported_media')
+        return None
+    images, video, audio = found
+    if len(images) + int(bool(video)) > MAX_SLIDES or not all(allowed_url(u, media=True) for u in images):
+        log.info('Reddit post result=unsupported_media')
+        return None
+    original = '\n\n'.join(t for t in (normalize_text(post.get('title')), normalize_text(post.get('selftext'))) if t)
+    if not original and not images and not video:
+        return None
+    author = normalize_text(post.get('author'))
+    return SocialPost(platform='Reddit', author='u/' + author if author else 'Автор Reddit',
+                      handle=normalize_text(post.get('subreddit')), original=original, translation=None,
+                      has_media=bool(images or video), image_urls=tuple(images), video_url=video,
+                      has_video=bool(video), audio_urls=audio, caption_known_empty=not original)
+
+
+async def fetch_reddit_post(session, url: str) -> SocialPost | None:
+    """www.reddit.com answers 403 to the VPS; old.reddit.com serves the same JSON."""
+    post_id = canonical_url(url).rsplit('/', 1)[1]
+    try:
+        async with session.get(f'https://old.reddit.com/comments/{post_id}.json', params={'raw_json': '1'},
+                               timeout=REQUEST_TIMEOUT, allow_redirects=False) as response:
+            if response.status != 200:
+                log.info('Reddit post unavailable status=%d', response.status)
+                return None
+            body = bytearray()
+            async for chunk in response.content.iter_chunked(65536):
+                body.extend(chunk)
+                if len(body) > 2 * 1024 * 1024:
+                    return None
+        return parse_reddit_json(json.loads(body))
+    except (aiohttp.ClientError, TimeoutError, ValueError, UnicodeError) as exc:
+        log.info('Reddit post unavailable error=%s', type(exc).__name__)
+        return None
+
+
 async def with_translation(session, post, contact_email: str, translate: bool):
     if not post or not translate or not post.original:
         return post
@@ -645,6 +725,8 @@ async def fetch_social_post(session: aiohttp.ClientSession, url: str,
         return await with_translation(session, await fetch_telegram_post(session, url), contact_email, translate)
     if host in YOUTUBE_HOSTS:
         return await with_translation(session, await youtube_short(session, url), contact_email, translate)
+    if host in REDDIT_HOSTS:
+        return await with_translation(session, await fetch_reddit_post(session, url), contact_email, translate)
     if host in X_HOSTS:
         post_id = post_id_from_x(url)
         data = await fetch_json(session, f'https://api.fxtwitter.com/2/status/{post_id}',

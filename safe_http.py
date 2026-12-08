@@ -11,12 +11,13 @@ import aiohttp
 API_HOSTS = {'api.fxtwitter.com', 'www.tiktok.com', 'api.mymemory.translated.net',
              'tnktok.com', 'vm.tnktok.com', 'vt.tnktok.com',
              'tiktok.com', 'vm.tiktok.com', 'vt.tiktok.com', 'm.tiktok.com',
-             't.me', 'www.youtube.com'}
+             't.me', 'www.youtube.com', 'old.reddit.com'}
 MEDIA_DOMAINS = ('twimg.com', 'tiktok.com', 'tiktokv.com', 'tiktokcdn.com',
                  'tiktokcdn-us.com', 'tiktokcdn-eu.com', 'muscdn.com',
                  'byteoversea.com', 'ibytedtos.com', 'ibyteimg.com', 'byteimg.com',
                  'twitter.com', 'x.com', 'syndication.twimg.com',
-                 'telesco.pe', 'cdn-telegram.org')  # Telegram public widget CDN.
+                 'telesco.pe', 'cdn-telegram.org',  # Telegram public widget CDN.
+                 'redd.it')  # v.redd.it, i.redd.it, preview.redd.it
 
 
 def public_ip(value: str) -> bool:

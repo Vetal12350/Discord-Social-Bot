@@ -23,7 +23,7 @@ from process_limits import under_pressure
 from mp4_info import InvalidMP4, inspect_mp4
 from safe_http import make_session
 from social_posts import MAX_SLIDES, SocialPost, fetch_social_post
-from animation import AnimationError, convert_animation
+from animation import AnimationError, binary, convert_animation, run_tool
 from webhook_repost import WebhookFailure, WebhookPoster, caption, delete_source_if_safe, units
 
 log = logging.getLogger('discord-video-bot')
@@ -95,6 +95,31 @@ def remember(store: OrderedDict, key, value, maximum: int = 1000):
         store.popitem(last=False)
 
 
+async def add_audio(session, post, folder, media, limit):
+    """Reddit keeps sound in a separate DASH file: copy both streams into one MP4, no re-encode."""
+    audio = folder / 'audio.mp4'
+    for url in post.audio_urls:
+        try:
+            await download_mp4(session, url, audio, limit)
+            break
+        except (RuntimeError, OSError, TimeoutError, aiohttp.ClientError):
+            audio.unlink(missing_ok=True)
+    else:
+        log.info('audio_merge result=skipped reason=audio_unavailable')
+        return
+    merged = folder / 'merged.mp4'
+    try:
+        await run_tool([binary('ffmpeg'), '-hide_banner', '-loglevel', 'error', '-nostdin',
+                        '-i', str(media), '-i', str(audio), '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy',
+                        '-movflags', 'frag_keyframe+empty_moov', '-f', 'mp4', 'pipe:1'], merged, limit)
+    except AnimationError as exc:
+        log.info('audio_merge result=failed reason=%s', exc.reason)
+        return
+    finally:
+        audio.unlink(missing_ok=True)
+    merged.replace(media)
+
+
 class VideoBot(discord.Client):
     def __init__(self, config: Config | None = None):
         intents = discord.Intents.default()
@@ -157,6 +182,8 @@ class VideoBot(discord.Client):
         if post and post.video_url and self.http_session:
             try:
                 await download_mp4(self.http_session, post.video_url, media, limit)
+                if post.audio_urls:
+                    await add_audio(self.http_session, post, folder, media, limit)
                 info = await MediaCache.disk(inspect_mp4, media)
                 if info.compatible:
                     await self.media_cache.put(cache_key, media)
@@ -177,7 +204,7 @@ class VideoBot(discord.Client):
             media.unlink(missing_ok=True)
         else:
             log.info('direct_mp4_skipped reason=no_direct_url')
-        if post and post.platform == 'Telegram':
+        if post and post.platform in {'Telegram', 'Reddit'}:
             raise RuntimeError('No public MP4 available')  # yt-dlp worker is for X/TikTok only.
         await run_media(source, folder, download=True, limit=limit)
         if not media.is_file() or media.stat().st_size == 0:
@@ -322,7 +349,7 @@ class VideoBot(discord.Client):
                                              source_log_key(source), message.id, message.channel.id)
                                     player_link = to_embed_url(source)
                                     video = info = None
-                                if info and post.platform == 'TikTok' and not info.audio_codecs:
+                                if info and (post.platform == 'TikTok' or post.audio_urls) and not info.audio_codecs:
                                     # A fitting silent variant does not prove the
                                     # source soundtrack was preserved.
                                     media_complete = False
