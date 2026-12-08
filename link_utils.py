@@ -25,6 +25,11 @@ X_HOSTS.update(
     for prefix in ("g", "t", "i", "d", "dl", "m", "o")
 )
 TIKTOK_HOSTS = {"tiktok.com", "www.tiktok.com", "m.tiktok.com", "vm.tiktok.com", "vt.tiktok.com"}
+TELEGRAM_HOSTS = {"t.me", "telegram.me", "www.telegram.me"}
+YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com"}
+# Public channel posts only: /c/ (private), joinchat and +invite never match.
+TELEGRAM_PATH = re.compile(r"/(?:s/)?([A-Za-z][A-Za-z0-9_]{3,31})/([0-9]{1,12})/?")
+SHORTS_PATH = re.compile(r"/shorts/([A-Za-z0-9_-]{11})/?")
 
 
 def extract_urls(message: str, limit: int = 3) -> list[str]:
@@ -58,6 +63,11 @@ def is_supported_url(url: str) -> bool:
                 return bool(re.fullmatch(r"/[A-Za-z0-9_-]+/?", p.path))
             return bool(re.fullmatch(r"/@[A-Za-z0-9_.-]{1,100}/(?:video|photo)/[0-9]{1,20}/?", p.path, re.IGNORECASE)
                         or re.fullmatch(r"/t/[A-Za-z0-9_-]+/?", p.path))
+        if host in TELEGRAM_HOSTS:
+            match = TELEGRAM_PATH.fullmatch(p.path)
+            return bool(match) and match.group(1).lower() not in {"joinchat", "addstickers", "share", "proxy"}
+        if host in YOUTUBE_HOSTS:
+            return bool(SHORTS_PATH.fullmatch(p.path))
         return False
     except ValueError:
         return False
@@ -71,6 +81,10 @@ def canonical_url(url: str) -> str:
     if p.hostname.lower() in X_HOSTS:
         post_id = re.search(r'/status/([0-9]+)', p.path, re.I).group(1)
         return f'https://x.com/i/status/{post_id}'
+    if p.hostname.lower() in TELEGRAM_HOSTS:
+        return 'https://t.me/%s/%s' % TELEGRAM_PATH.fullmatch(p.path).groups()
+    if p.hostname.lower() in YOUTUBE_HOSTS:
+        return 'https://www.youtube.com/shorts/' + SHORTS_PATH.fullmatch(p.path).group(1)
     return urlunsplit(('https', p.hostname.lower(), p.path.rstrip('/'), '', ''))
 
 
@@ -81,6 +95,10 @@ def source_log_key(url: str) -> str:
     parsed = urlsplit(url)
     if parsed.hostname.lower() in X_HOSTS:
         return 'x:' + re.search(r'/status/([0-9]+)', parsed.path, re.I).group(1)
+    if parsed.hostname.lower() in TELEGRAM_HOSTS:
+        return 'telegram:' + TELEGRAM_PATH.fullmatch(parsed.path).group(2)
+    if parsed.hostname.lower() in YOUTUBE_HOSTS:
+        return 'youtube:' + SHORTS_PATH.fullmatch(parsed.path).group(1)
     match = re.search(r'/(?:video|photo)/([0-9]+)', parsed.path, re.I)
     if match:
         return 'tiktok:' + match.group(1)
@@ -93,6 +111,8 @@ def to_embed_url(url: str) -> str:
         raise ValueError("Unsupported or malformed social link")
     p = urlsplit(url)
     host = (p.hostname or "").lower()
+    if host in TELEGRAM_HOSTS or host in YOUTUBE_HOSTS:
+        return canonical_url(url)  # Discord shows these natively: post card / YouTube player.
     if host in X_HOSTS:
         proxy = "fixupx.com"
     elif host == "vm.tiktok.com":

@@ -1,4 +1,4 @@
-"""Read public X/TikTok post text and optionally translate it into Russian.
+"""Read public X/TikTok/Telegram/YouTube Shorts posts; optionally translate to Russian.
 
 No paid APIs. FxTwitter provides X metadata/translation. TikTok uses public
 metadata (oEmbed, then yt-dlp fallback) and a limited free MyMemory API.
@@ -25,7 +25,8 @@ except ImportError:
     LangDetectException = ValueError
     detect = None
 
-from link_utils import X_HOSTS, TIKTOK_HOSTS, is_supported_url, to_embed_url
+from link_utils import (X_HOSTS, TIKTOK_HOSTS, TELEGRAM_HOSTS, YOUTUBE_HOSTS, canonical_url,
+                        is_supported_url, to_embed_url)
 from media import run_media
 from protected_text import mask_tokens, preserves_tokens, restore_tokens
 from tiktok_photos import fetch_tiktok_photo_post
@@ -459,6 +460,121 @@ async def tiktok_proxy_metadata(session, url: str) -> SocialPost | None:
         return None
 
 
+TELEGRAM_BACKGROUND = re.compile(r"background-image:\s*url\(\s*['\"]?([^'\")]+)")
+# Media the bot cannot copy (files, voice, round videos, polls...): keep the source.
+TELEGRAM_OTHER_MEDIA = ('document', 'roundvideo', 'voice', 'sticker', 'poll', 'location',
+                        'venue', 'contact', 'game', 'invoice', 'giveaway')
+VOID_TAGS = {'br', 'img', 'meta', 'link', 'input', 'hr', 'source', 'wbr'}
+
+
+class TelegramWidget(HTMLParser):
+    """Read the t.me embed widget: author, text, photos, videos. Never runs scripts."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.author, self.text, self.photos, self.videos = [], [], [], []
+        self.other = self.error = False
+        self.open = []  # (tag, role) for currently open elements
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        classes = (attributes.get('class') or '').split()
+        roles = {role for _, role in self.open}
+        if tag == 'br' and 'text' in roles:
+            self.text.append('\n')
+        if 'tgme_widget_message_error' in classes:
+            self.error = True
+        if any(c.startswith('tgme_widget_message_' + kind) for c in classes for kind in TELEGRAM_OTHER_MEDIA):
+            self.other = True
+        if 'tgme_widget_message_photo_wrap' in classes:
+            match = TELEGRAM_BACKGROUND.search(attributes.get('style') or '')
+            self.photos.append(match.group(1) if match else '')
+        if tag == 'video' and 'tgme_widget_message_video' in classes:
+            self.videos.append(attributes.get('src') or '')  # No src: too big for the web widget.
+        if tag not in VOID_TAGS:
+            role = ('author' if 'tgme_widget_message_owner_name' in classes else
+                    'text' if 'tgme_widget_message_text' in classes else None)
+            self.open.append((tag, role))
+
+    def handle_endtag(self, tag):
+        for index in range(len(self.open) - 1, -1, -1):
+            if self.open[index][0] == tag:
+                del self.open[index:]
+                return
+
+    def handle_data(self, data):
+        roles = {role for _, role in self.open}
+        if 'text' in roles:
+            self.text.append(data)
+        elif 'author' in roles:
+            self.author.append(data)
+
+
+def clean(value: str) -> str:
+    return re.sub(r'[\x00-\x08\x0b-\x1f\x7f]', '', value).strip()
+
+
+def parse_telegram_html(page: str, channel: str) -> SocialPost | None:
+    widget = TelegramWidget()
+    widget.feed(page)
+    original = clean(''.join(widget.text))
+    photos, videos = widget.photos, widget.videos
+    if widget.error or not (original or photos or videos):
+        return None
+    # A gallery is published whole or not at all (one video and 10 files per message).
+    if (len(videos) > 1 or len(photos) + len(videos) > 10
+            or not all(allowed_url(url, media=True) for url in photos)
+            or any(url and not allowed_url(url, media=True) for url in videos)):
+        log.info('Telegram post result=unsupported_media photos=%d videos=%d', len(photos), len(videos))
+        return None
+    return SocialPost(
+        platform='Telegram', author=clean(''.join(widget.author)) or channel, handle=channel,
+        original=original, translation=None, has_media=bool(photos or videos or widget.other),
+        image_urls=tuple(photos), video_url=videos[0] if videos else '', has_video=bool(videos),
+        media_complete=not widget.other, caption_known_empty=not original)
+
+
+async def fetch_telegram_post(session, url: str) -> SocialPost | None:
+    source = canonical_url(url)
+    try:
+        async with session.get(source, params={'embed': '1', 'mode': 'tme'}, timeout=REQUEST_TIMEOUT,
+                               allow_redirects=False) as response:
+            if response.status != 200:
+                log.info('Telegram post unavailable status=%d', response.status)
+                return None
+            body = bytearray()
+            async for chunk in response.content.iter_chunked(65536):
+                body.extend(chunk)
+                if len(body) > 1024 * 1024:
+                    return None
+    except (aiohttp.ClientError, TimeoutError) as exc:
+        log.info('Telegram post unavailable error=%s', type(exc).__name__)
+        return None
+    return parse_telegram_html(body.decode('utf-8', errors='replace'), urlsplit(source).path.split('/')[1])
+
+
+async def youtube_short(session, url: str) -> SocialPost | None:
+    """Title and channel only: Discord plays the Short itself, nothing is downloaded."""
+    data = await fetch_json(session, 'https://www.youtube.com/oembed',
+                            params={'url': canonical_url(url), 'format': 'json'})
+    title = normalize_text((data or {}).get('title'))
+    if not title:
+        return None
+    return SocialPost(platform='YouTube', author=normalize_text(data.get('author_name')) or 'Автор YouTube',
+                      handle='', original=title, translation=None, has_media=True)
+
+
+async def with_translation(session, post, contact_email: str, translate: bool):
+    if not post or not translate or not post.original:
+        return post
+    language = await asyncio.to_thread(detect_source_language, post.original)
+    if not language or language == 'ru':
+        return replace(post, language=language or '')
+    translated = await mymemory_translation(session, post.original, language, contact_email)
+    return replace(post, language=language, translation=translated,
+                   translation_unavailable=not bool(translated))
+
+
 async def resolve_tiktok_url(session, url: str) -> str | None:
     """Resolve TikTok short links through bounded first-party redirects only.
 
@@ -511,6 +627,10 @@ async def fetch_social_post(session: aiohttp.ClientSession, url: str,
     if not is_supported_url(url):
         return None
     host = (urlsplit(url).hostname or '').lower()
+    if host in TELEGRAM_HOSTS:
+        return await with_translation(session, await fetch_telegram_post(session, url), contact_email, translate)
+    if host in YOUTUBE_HOSTS:
+        return await with_translation(session, await youtube_short(session, url), contact_email, translate)
     if host in X_HOSTS:
         post_id = post_id_from_x(url)
         data = await fetch_json(session, f'https://api.fxtwitter.com/2/status/{post_id}',
