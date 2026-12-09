@@ -165,10 +165,15 @@ class SourceInfo:
     frame_rate: float = 0.0
 
     @property
-    def preserve_short_frames(self) -> bool:
-        # Only affects explicit GIF conversion. Never reclassifies an ordinary video.
+    def preserve_frames(self) -> bool:
+        """Keep every source frame and its own delay instead of resampling to a fixed FPS.
+
+        A fixed fps filter drops short frames of irregular GIFs (a 40 ms frame
+        between 15 FPS ticks). Resample only sources faster than MAX_FPS.
+        """
         frames = self.frame_count or math.ceil(self.duration * self.frame_rate)
-        return self.duration < 0.25 and 2 <= frames <= 8 and 0 < self.frame_rate <= 60
+        tiny = self.duration < 0.25 and 2 <= frames <= 8 and 0 < self.frame_rate <= 60
+        return tiny or (frames >= 2 and 0 < self.frame_rate <= MAX_FPS)
 
 
 def source_info(data: dict) -> SourceInfo:
@@ -272,14 +277,14 @@ def conversion_command(ffmpeg: str, source: Path, info: SourceInfo, *, gif: bool
     profile = profile or (GIF_PROFILE if gif else PROFILES[0])
     width, height = target_size(info, profile.side)
     # A fixed 12/10 FPS filter can drop one of two frames in an 80 ms animation.
-    filters = ('' if info.preserve_short_frames else f'fps={profile.fps},')
+    filters = ('' if info.preserve_frames else f'fps={profile.fps},')
     filters += f'scale={width}:{height}:flags=bilinear,setsar=1'
     command = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin', '-max_alloc', '67108864',
                '-threads', '1', '-filter_threads', '1', '-filter_complex_threads', '1',
                '-protocol_whitelist', 'file', '-f', 'mov', '-enable_drefs', '0', '-use_absolute_path', '0',
                '-i', str(source.resolve()), '-map', '[out]' if gif else '0:v:0', '-an', '-sn', '-dn', '-map_metadata', '-1',
                '-t', str(MAX_SECONDS + 1), '-frames:v', str(MAX_FRAMES), '-threads', '1']
-    if info.preserve_short_frames:
+    if info.preserve_frames:
         command += ['-enc_time_base', '1:1000']
     if gif:
         # Per-frame palettes keep this graph streaming; a whole-clip palette buffers frames.
@@ -297,7 +302,7 @@ def correct_short_webp_duration(path: Path, expected_duration: float):
 
     ANMF stores a 24-bit duration at byte 12 of its frame header. In passthrough
     mode FFmpeg can repeat the preceding delay for the final frame (60+60 ms
-    instead of a source's 60+20 ms). Only adjust this last hold in short GIFs.
+    instead of a source's 60+20 ms). Only adjust this last hold when frames are preserved.
     """
     with path.open('r+b') as stream:
         total_size = path.stat().st_size
@@ -327,7 +332,7 @@ def correct_short_webp_duration(path: Path, expected_duration: float):
             raise AnimationError('WebP has fewer than two frames', reason='invalid_animation')
         expected_ms = round(expected_duration * 1000)
         remaining = expected_ms - sum(delay for _, delay in frames[:-1])
-        if not 16 <= remaining <= 250 or abs(sum(delay for _, delay in frames) - expected_ms) > 100:
+        if not 16 <= remaining <= 1000:
             raise AnimationError('Cannot preserve source frame timing', reason='invalid_timing')
         stream.seek(frames[-1][0])
         stream.write(remaining.to_bytes(3, 'little'))
@@ -372,9 +377,9 @@ async def _convert_animation(source: Path, folder: Path, limit: int) -> tuple[Pa
     data = json.loads(metadata.read_text(encoding='utf-8'))
     info = source_info(data)
     log.info('gif_source bytes=%d codec=%r width=%d height=%d duration=%s frames=%d '
-             'fps=%s preserve_short_frames=%s',
+             'fps=%s preserve_frames=%s',
              source.stat().st_size, data['streams'][0].get('codec_name'), info.width, info.height, info.duration, info.frame_count,
-             info.frame_rate, info.preserve_short_frames)
+             info.frame_rate, info.preserve_frames)
     failures = []
     profile = PROFILES[0]
     for attempt in range(2):
@@ -386,7 +391,7 @@ async def _convert_animation(source: Path, folder: Path, limit: int) -> tuple[Pa
                  profile.name, stage, width, height, limit)
         try:
             await invoke(command, destination, limit)
-            if info.preserve_short_frames and not gif:
+            if info.preserve_frames and not gif:
                 correct_short_webp_duration(destination, info.duration)
             stage = 'validate'
             # Validate in a bounded process as well, keeping frame decoding off the bot event loop.
@@ -394,7 +399,7 @@ async def _convert_animation(source: Path, folder: Path, limit: int) -> tuple[Pa
                             str(info.duration), str(width), str(height), str(limit)], report, 65536, timeout=10)
             result = json.loads(report.read_text(encoding='utf-8'))
             result['profile'] = profile.name
-            result['preserve_short_frames'] = info.preserve_short_frames
+            result['preserve_frames'] = info.preserve_frames
             log.info('gif_attempt profile=%s result=success format=%s frames=%s bytes=%s duration=%s',
                      profile.name, result['format'], result['frames'], result['bytes'], result['duration'])
             return destination, result

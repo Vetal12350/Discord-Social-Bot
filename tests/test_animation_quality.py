@@ -42,7 +42,7 @@ class AnimationQualityTests(unittest.TestCase):
 
     def test_tiny_animations_keep_original_frames(self):
         source = SourceInfo(0.08, 320, 240, frame_count=3, frame_rate=37.5)
-        self.assertTrue(source.preserve_short_frames)
+        self.assertTrue(source.preserve_frames)
         cmd, _, _ = conversion_command(
             'ffmpeg', __import__('pathlib').Path('/tmp/short.mp4'), source,
             gif=False, profile=PROFILES[0])
